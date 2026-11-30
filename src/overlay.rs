@@ -21,7 +21,13 @@ use bevy::{
         keyboard::{Key, KeyCode, KeyboardInput, keyboard_input_system},
         mouse::{MouseButton, MouseButtonInput, mouse_button_input_system},
     },
-    input_focus::{FocusCause, FocusedInput, InputFocus, InputFocusSystems},
+    input_focus::{
+        FocusCause,
+        FocusedInput,
+        InputFocus,
+        InputFocusSystems,
+        tab_navigation::TabIndex,
+    },
     picking::Pickable,
     prelude::*,
     text::{
@@ -900,6 +906,9 @@ fn sync_editor(
                                 },
                                 BackgroundColor(FIELD_BG),
                                 BorderColor::all(MUTED),
+                                Pickable::default(),
+                                // Bevy's pointer focus resolver uses TabIndex even outside tab order.
+                                TabIndex(-1),
                                 TextInput,
                                 EditableText {
                                     allow_newlines: false,
@@ -1131,4 +1140,239 @@ fn update_tooltip(
         .max(8.0);
     node.left = Val::Px(x);
     node.top = Val::Px(y);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Debug;
+
+    use bevy::{
+        camera::{CameraPlugin, ComputedCameraValues, RenderTargetInfo},
+        image::{ImagePlugin, TextureAtlasPlugin},
+        input::InputPlugin,
+        input_focus::{InputDispatchPlugin, InputFocusPlugin},
+        mesh::MeshPlugin,
+        picking::{DefaultPickingPlugins, events::PointerPress},
+        text::TextPlugin,
+        ui::{
+            UiPlugin,
+            picking_backend::{UiPickingCamera, UiPickingSettings},
+        },
+        window::{CursorMoved, WindowEvent},
+    };
+
+    use super::*;
+
+    #[derive(Resource, Default)]
+    struct HostPresses(u32);
+
+    #[test]
+    fn note_field_reclaims_focus_without_pressing_the_host() -> Result<(), BevyError> {
+        for require_markers in [false, true] {
+            check_note_field_focus(require_markers)
+                .map_err(|error| format!("require_markers={require_markers}: {error}"))?;
+        }
+        Ok(())
+    }
+
+    fn check_note_field_focus(require_markers: bool) -> Result<(), BevyError> {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            ImagePlugin::default(),
+            TextureAtlasPlugin,
+            WindowPlugin::default(),
+            InputPlugin,
+            InputFocusPlugin,
+            InputDispatchPlugin,
+            TransformPlugin,
+            MeshPlugin,
+            CameraPlugin,
+            TextPlugin,
+            UiPlugin,
+            DefaultPickingPlugins,
+            UiDebuggerPlugin::default(),
+        ))
+        .init_resource::<HostPresses>()
+        .insert_resource(UiPickingSettings { require_markers });
+        let (window, resolution) = app
+            .world_mut()
+            .query_filtered::<(Entity, &Window), With<PrimaryWindow>>()
+            .single(app.world())
+            .map(|(entity, window)| (entity, window.resolution.clone()))?;
+        app.world_mut().spawn((
+            Camera2d,
+            UiPickingCamera,
+            Camera {
+                computed: ComputedCameraValues {
+                    target_info: Some(RenderTargetInfo {
+                        physical_size: resolution.physical_size(),
+                        scale_factor: resolution.scale_factor(),
+                    }),
+                    ..default()
+                },
+                ..default()
+            },
+        ));
+        app.world_mut()
+            .spawn((
+                Node {
+                    width: Val::Percent(100.0),
+                    height: Val::Percent(100.0),
+                    ..default()
+                },
+                Pickable::default(),
+            ))
+            .observe(|_: On<PointerPress>, mut presses: ResMut<HostPresses>| presses.0 += 1);
+        app.update();
+
+        let state = app.world().resource::<OverlayState>();
+        let pencil = state.pencil.ok_or("inspector button missing")?;
+        let game_note = state.game_note.ok_or("game note button missing")?;
+        let outside = Vec2::splat(32.0);
+        check_eq(
+            click(&mut app, window, outside)?,
+            true,
+            "ordinary mouse press",
+        )?;
+        check_eq(
+            app.world().resource::<HostPresses>().0,
+            1,
+            "host press count",
+        )?;
+
+        let pencil = center(&app, pencil)?;
+        click(&mut app, window, pencil)?;
+        let game_note = center(&app, game_note)?;
+        click(&mut app, window, game_note)?;
+        let input = app
+            .world()
+            .resource::<OverlayState>()
+            .editor_input
+            .ok_or("editor missing")?;
+        let field = center(&app, input)?;
+        let node = app
+            .world()
+            .entity(input)
+            .get::<ComputedNode>()
+            .ok_or("field layout missing")?;
+        let left_padding = f32::midpoint(-node.size().x / 2.0, node.content_box().min.x);
+        let padding = field + Vec2::X * left_padding;
+        check_eq(
+            app.world().resource::<InputFocus>().get(),
+            Some(input),
+            "editor focus",
+        )?;
+
+        for (position, previous, expected) in [(field, "", "a"), (padding, "a", "aa")] {
+            click(&mut app, window, outside)?;
+            check_eq(
+                app.world().resource::<InputFocus>().get(),
+                None,
+                "focus after outside click",
+            )?;
+            type_a(&mut app, window);
+            check_eq(value(&app, input)?.as_str(), previous, "unfocused draft")?;
+
+            check_eq(
+                click(&mut app, window, position)?,
+                false,
+                "host mouse press during refocus",
+            )?;
+            check_eq(
+                app.world().resource::<InputFocus>().get(),
+                Some(input),
+                "editor focus",
+            )?;
+            check_eq(
+                app.world().resource::<UiDebuggerInput>().0,
+                true,
+                "debugger input ownership",
+            )?;
+            check_eq(
+                app.world().resource::<HostPresses>().0,
+                1,
+                "host press count",
+            )?;
+            type_a(&mut app, window);
+            check_eq(value(&app, input)?.as_str(), expected, "refocused draft")?;
+        }
+        Ok(())
+    }
+
+    fn check_eq<T: PartialEq + Debug>(
+        actual: T,
+        expected: T,
+        label: &str,
+    ) -> Result<(), BevyError> {
+        if actual == expected {
+            Ok(())
+        } else {
+            Err(format!("{label}: expected {expected:?}, got {actual:?}").into())
+        }
+    }
+
+    fn center(app: &App, entity: Entity) -> Result<Vec2, BevyError> {
+        let transform = app
+            .world()
+            .entity(entity)
+            .get::<UiGlobalTransform>()
+            .ok_or("UI transform missing")?;
+        Ok(transform.transform_point2(Vec2::ZERO))
+    }
+
+    fn value(app: &App, entity: Entity) -> Result<String, BevyError> {
+        Ok(app
+            .world()
+            .entity(entity)
+            .get::<EditableText>()
+            .ok_or("editable text missing")?
+            .value()
+            .to_string())
+    }
+
+    fn click(app: &mut App, window: Entity, position: Vec2) -> Result<bool, BevyError> {
+        app.world_mut()
+            .get_mut::<Window>(window)
+            .ok_or("window missing")?
+            .set_physical_cursor_position(Some(position.as_dvec2()));
+        app.world_mut()
+            .write_message(WindowEvent::CursorMoved(CursorMoved {
+                window,
+                position,
+                delta: None,
+            }));
+        app.update();
+        let mut host_pressed = false;
+        for state in [ButtonState::Pressed, ButtonState::Released] {
+            let input = MouseButtonInput {
+                button: MouseButton::Left,
+                state,
+                window,
+            };
+            app.world_mut().write_message(input);
+            app.world_mut().write_message(WindowEvent::from(input));
+            app.update();
+            host_pressed |= app
+                .world()
+                .resource::<ButtonInput<MouseButton>>()
+                .just_pressed(MouseButton::Left);
+        }
+        Ok(host_pressed)
+    }
+
+    fn type_a(app: &mut App, window: Entity) {
+        for state in [ButtonState::Pressed, ButtonState::Released] {
+            app.world_mut().write_message(KeyboardInput {
+                key_code: KeyCode::KeyA,
+                logical_key: Key::Character("a".into()),
+                state,
+                text: state.is_pressed().then(|| "a".into()),
+                repeat: false,
+                window,
+            });
+        }
+        app.update();
+    }
 }
