@@ -3,6 +3,7 @@
 use std::fmt::Write as _;
 
 use bevy::{
+    asset::{AssetServer, Handle},
     camera::visibility::InheritedVisibility,
     ecs::{
         component::{Component, Components},
@@ -12,10 +13,21 @@ use bevy::{
         system::Query,
         world::EntityRef,
     },
+    image::Image,
     math::{Rect, Vec2},
     prelude::*,
     reflect::TypeRegistry,
-    ui::{CalculatedClip, ComputedNode, GlobalZIndex, Node, UiGlobalTransform, UiStack, ZIndex},
+    ui::{
+        BackgroundColor,
+        CalculatedClip,
+        ComputedNode,
+        GlobalZIndex,
+        Node,
+        UiGlobalTransform,
+        UiStack,
+        ZIndex,
+        widget::ImageNode,
+    },
     window::{PrimaryWindow, Window},
 };
 
@@ -47,7 +59,7 @@ pub(crate) type GameNodes<'w, 's> = Query<
 /// Identity of a UI node at the moment it was annotated.
 ///
 /// `rect` is in logical pixels with a top-left origin, matching `Window::cursor_position`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct UiTarget {
     /// Entity that was annotated.
     pub entity: Entity,
@@ -59,6 +71,12 @@ pub struct UiTarget {
     pub markers: Vec<String>,
     /// Own and descendant text, joined with `" / "`.
     pub text: Option<String>,
+    /// Asset paths (or asset IDs) of own and descendant `ImageNode`s, with optional atlas index.
+    pub images: Vec<String>,
+    /// Own non-transparent `BackgroundColor` as `#rrggbbaa`, when present.
+    pub background: Option<String>,
+    /// 0-based sibling index inside the parent's `Children`, when parented.
+    pub child_index: Option<usize>,
     /// Axis-aligned bounding box on screen, logical pixels.
     pub rect: Rect,
     /// `GlobalZIndex` or `ZIndex` of the node, when present.
@@ -80,8 +98,21 @@ impl UiTarget {
             out.push(' ');
             out.push_str(short_path(marker));
         }
+        if let Some(idx) = self.child_index {
+            let _ = write!(out, "[{idx}]");
+        }
         if let Some(text) = &self.text {
             let _ = write!(out, " {text:?}");
+        }
+        if let Some(image) = self.images.first() {
+            let _ = write!(out, " img:{}", short_asset(image));
+            if self.images.len() > 1 {
+                let _ = write!(out, "+{}", self.images.len() - 1);
+            }
+        } else if self.text.is_none()
+            && let Some(bg) = &self.background
+        {
+            let _ = write!(out, " bg:{bg}");
         }
         let _ = write!(
             out,
@@ -97,15 +128,23 @@ impl UiTarget {
     /// Multi-line identity, used as the editor header.
     pub fn detail(&self) -> String {
         let mut lines = vec![format!(
-            "#{} {}",
+            "#{} {}{}",
             self.id,
-            self.name.as_deref().unwrap_or("(unnamed)")
+            self.name.as_deref().unwrap_or("(unnamed)"),
+            self.child_index
+                .map_or_else(String::new, |idx| format!(" [{idx}]"))
         )];
         if !self.markers.is_empty() {
             lines.push(self.markers.join(", "));
         }
         if let Some(text) = &self.text {
             lines.push(format!("text: {text}"));
+        }
+        if !self.images.is_empty() {
+            lines.push(format!("images: {}", self.images.join(", ")));
+        }
+        if let Some(bg) = &self.background {
+            lines.push(format!("bg: {bg}"));
         }
         lines.push(format!(
             "rect: {:.0}x{:.0} @ ({:.0},{:.0})  z: {}",
@@ -167,6 +206,9 @@ pub(crate) fn describe(world: &World, entity: Entity, scale: f32) -> Option<UiTa
         name: entity_ref.get::<Name>().map(|n| n.as_str().to_string()),
         markers: markers_of(entity_ref, components, &registry),
         text: collect_text(world, entity),
+        images: collect_images(world, entity),
+        background: background_hex(entity_ref),
+        child_index: sibling_index(world, entity),
         rect: node_rect(computed, transform, scale),
         z_index: entity_ref
             .get::<GlobalZIndex>()
@@ -206,6 +248,61 @@ fn is_engine_path(path: &str) -> bool {
 
 fn short_path(path: &str) -> &str {
     path.rsplit("::").next().unwrap_or(path)
+}
+
+fn short_asset(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn collect_images(world: &World, entity: Entity) -> Vec<String> {
+    let asset_server = world.get_resource::<AssetServer>();
+    let default_handle = Handle::<Image>::default();
+    let mut images = Vec::new();
+    let mut queue = std::collections::VecDeque::from([(entity, 0usize)]);
+    while let Some((current, depth)) = queue.pop_front() {
+        let Ok(entity_ref) = world.get_entity(current) else {
+            continue;
+        };
+        if let Some(image_node) = entity_ref.get::<ImageNode>()
+            && image_node.image != default_handle
+        {
+            let mut label = asset_server
+                .and_then(|server| server.get_path(&image_node.image))
+                .map(|path| path.to_string())
+                .or_else(|| image_node.image.path().map(ToString::to_string))
+                .unwrap_or_else(|| format!("Image#{:?}", image_node.image.id()));
+            if let Some(atlas) = &image_node.texture_atlas {
+                let _ = write!(label, "[{}]", atlas.index);
+            }
+            if !images.contains(&label) {
+                images.push(label);
+            }
+        }
+        if depth < 3
+            && let Some(children) = entity_ref.get::<Children>()
+        {
+            queue.extend(children.iter().map(|child| (child, depth + 1)));
+        }
+        if images.len() >= 8 {
+            break;
+        }
+    }
+    images
+}
+
+fn background_hex(entity: EntityRef) -> Option<String> {
+    let color = entity.get::<BackgroundColor>()?.0.to_srgba();
+    if color.alpha <= 0.0 {
+        return None;
+    }
+    let [r, g, b, a] = color.to_u8_array();
+    Some(format!("#{r:02x}{g:02x}{b:02x}{a:02x}"))
+}
+
+fn sibling_index(world: &World, entity: Entity) -> Option<usize> {
+    let parent = world.get_entity(entity).ok()?.get::<ChildOf>()?.parent();
+    let children = world.get_entity(parent).ok()?.get::<Children>()?;
+    children.iter().position(|child| child == entity)
 }
 
 fn collect_text(world: &World, entity: Entity) -> Option<String> {
@@ -357,5 +454,59 @@ mod tests {
         assert_eq!(nodes.get(&world).ok().and_then(hit), Some(overlay));
         world.entity_mut(overlay).insert(IgnoreUiDebugPick);
         assert_eq!(nodes.get(&world).ok().and_then(hit), Some(target));
+    }
+
+    #[test]
+    fn describe_distinguishes_non_text_image_swaps_and_sibling_indices() {
+        let mut world = World::new();
+        world.init_resource::<AppTypeRegistry>();
+
+        let mut images = Assets::<Image>::default();
+        let img_a = images.add(Image::default());
+        let img_b = images.add(Image::default());
+
+        let parent = world.spawn(Node::default()).id();
+
+        let first = world
+            .spawn((
+                ChildOf(parent),
+                Node::default(),
+                ComputedNode::default(),
+                UiGlobalTransform::default(),
+                ImageNode::new(img_a),
+            ))
+            .id();
+        let second = world
+            .spawn((
+                ChildOf(parent),
+                Node::default(),
+                ComputedNode::default(),
+                UiGlobalTransform::default(),
+                BackgroundColor(Color::srgba(0.2, 0.4, 0.6, 1.0)),
+            ))
+            .id();
+
+        let before = describe(&world, first, 1.0);
+        assert!(before.is_some());
+        if let Some(before) = before {
+            assert_eq!(before.child_index, Some(0));
+            assert_eq!(before.images.len(), 1);
+            world.entity_mut(first).insert(ImageNode::new(img_b));
+            let after = describe(&world, first, 1.0);
+            assert!(after.is_some());
+            if let Some(after) = after {
+                assert_ne!(before.images, after.images);
+                assert_ne!(before.summary(), after.summary());
+                assert_ne!(before.detail(), after.detail());
+            }
+        }
+
+        let sibling = describe(&world, second, 1.0);
+        assert!(sibling.is_some());
+        if let Some(sibling) = sibling {
+            assert_eq!(sibling.child_index, Some(1));
+            assert_eq!(sibling.images, Vec::<String>::new());
+            assert!(sibling.background.is_some());
+        }
     }
 }

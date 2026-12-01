@@ -725,21 +725,22 @@ fn in_subtree(entity: Entity, root: Entity, parents: &Query<&ChildOf>) -> bool {
 }
 
 /// Exclusive step: builds identities for the hovered and selected nodes and applies the
-/// editor decision so the heavy part runs only when something changed.
+/// editor decision. Re-describes the hovered node while inspecting so in-place swaps of
+/// non-text content (such as standing portraits or item icons on the same entity) stay current.
 fn describe(world: &mut World) {
     let scale = inspect::primary_window_scale(world);
-    let (hover, selected, hover_changed, selected_changed, action) = {
+    let (inspecting, hover, selected, selected_changed, action) = {
         let state = world.resource::<OverlayState>();
         let hover = state.hovered.map(|(entity, _)| entity);
         (
+            state.visible && state.inspecting,
             hover,
             state.selected,
-            hover != state.described_hover,
             state.selected != state.described_selected,
             state.editor_action,
         )
     };
-    let hover_target = hover_changed
+    let hover_target = (inspecting && selected.is_none())
         .then(|| hover.and_then(|entity| inspect::describe(world, entity, scale)))
         .flatten();
     let target = match selected {
@@ -750,9 +751,11 @@ fn describe(world: &mut World) {
     };
     {
         let mut state = world.resource_mut::<OverlayState>();
-        if hover_changed {
-            state.described_hover = hover;
+        state.described_hover = hover;
+        if inspecting && selected.is_none() {
             state.hover_target = hover_target;
+        } else if hover.is_none() {
+            state.hover_target = None;
         }
         if selected_changed {
             state.described_selected = selected;
@@ -770,7 +773,10 @@ fn apply_editor_action(world: &mut World, action: EditorAction) {
         return;
     };
     if action == EditorAction::Cancel {
-        world.resource_mut::<OverlayState>().selected = None;
+        let mut state = world.resource_mut::<OverlayState>();
+        state.selected = None;
+        state.described_selected = None;
+        state.target = None;
         return;
     }
     let text = world
@@ -794,7 +800,12 @@ fn apply_editor_action(world: &mut World, action: EditorAction) {
     let Some(cursor) = state.selected_at else {
         return;
     };
-    world.resource_mut::<OverlayState>().selected = None;
+    {
+        let mut state = world.resource_mut::<OverlayState>();
+        state.selected = None;
+        state.described_selected = None;
+        state.target = None;
+    }
     if text.is_empty() {
         return;
     }

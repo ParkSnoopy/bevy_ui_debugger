@@ -60,6 +60,18 @@ impl Note {
                 strings(&target.markers),
                 target.text.as_deref().map_or("null".to_string(), json_str),
             );
+            if !target.images.is_empty() {
+                let _ = write!(out, "\"images\":[{}],", strings(&target.images));
+            }
+            if target.text.is_none()
+                && target.images.is_empty()
+                && let Some(bg) = &target.background
+            {
+                let _ = write!(out, "\"bg\":{},", json_str(bg));
+            }
+            if let Some(index) = target.child_index {
+                let _ = write!(out, "\"index\":{index},");
+            }
             if verbose {
                 let _ = write!(
                     out,
@@ -237,6 +249,9 @@ mod tests {
                 name: Some("top_bar".to_owned()),
                 markers: Vec::new(),
                 text: Some("DEMO GAME / depth 3".to_owned()),
+                images: Vec::new(),
+                background: None,
+                child_index: None,
                 rect: bevy::math::Rect::new(0.0, 0.0, 1280.0, 56.0),
                 z_index: Some(0),
                 ancestry: vec!["Node#328".to_owned()],
@@ -283,5 +298,18 @@ mod tests {
             "UI_DEBUG_NOTE {\"seq\":1,\"t\":11.856,\"scope\":\"game\",\
              \"cursor\":[996.6,36.1],\"window\":[1280.0,720.0],\"note\":\"Camera moves too fast\"}"
         );
+    }
+
+    #[test]
+    fn non_text_note_emits_images_and_child_index() {
+        let mut note = sample_note();
+        if let Some(target) = &mut note.target {
+            target.text = None;
+            target.images = vec!["textures/sprites/stand_goblin.png".to_owned()];
+            target.child_index = Some(2);
+        }
+        let line = note.to_line(false);
+        assert!(line.contains("\"images\":[\"textures/sprites/stand_goblin.png\"],"));
+        assert!(line.contains("\"index\":2,"));
     }
 }
