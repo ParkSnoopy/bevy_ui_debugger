@@ -10,13 +10,16 @@ keywords = ["bevy", "ui", "debug", "annotation", "gamedev"]
 categories = ["game-development", "development-tools"]
 
 [features]
-default = ["component-names"]
+default = ["component-names", "system-clipboard"]
 # Keeps component type names at runtime so notes can list marker components.
 component-names = ["bevy/debug"]
+# Connects the note editor's copy/cut/paste shortcuts to the OS clipboard.
+system-clipboard = ["bevy/system_clipboard"]
 
 [dependencies]
 bevy = { version = "0.20", default-features = false, features = [
     "std",
+    "bevy_clipboard",
     "bevy_ui_widgets",
     "bevy_picking",
     "ui_picking",

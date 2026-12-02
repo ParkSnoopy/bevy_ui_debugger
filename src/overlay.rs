@@ -38,6 +38,7 @@ use bevy::{
         FontSource,
         TextColor,
         TextCursorStyle,
+        TextEdit,
         TextFont,
         TextLayout,
     },
@@ -218,7 +219,10 @@ impl Plugin for UiDebuggerPlugin {
                     .after(keyboard_input_system)
                     .before(InputFocusSystems::Dispatch),
             )
-            .add_systems(PostUpdate, replay_stashed_keys.after(EditableTextSystems))
+            .add_systems(
+                PostUpdate,
+                (replay_stashed_keys, flatten_editor_newlines).after(EditableTextSystems),
+            )
             .add_systems(
                 Update,
                 (
@@ -1030,21 +1034,63 @@ fn replay_stashed_keys(
 
 fn on_editor_key(
     mut event: On<FocusedInput<KeyboardInput>>,
-    inputs: Query<&EditableText>,
+    mut inputs: Query<&mut EditableText>,
     keys: Res<ButtonInput<Key>>,
+    key_codes: Res<ButtonInput<KeyCode>>,
     mut state: ResMut<OverlayState>,
 ) {
     let input = &event.input;
     if input.state != ButtonState::Pressed {
         return;
     }
-    let Ok(editable) = inputs.get(event.focused_entity) else {
+    let Ok(mut editable) = inputs.get_mut(event.focused_entity) else {
         return;
     };
     if editable.is_composing() {
         return;
     }
-    let modified = keys.pressed(Key::Control) || keys.pressed(Key::Super) || keys.pressed(Key::Alt);
+    let ctrl_pressed = keys.pressed(Key::Control)
+        || key_codes.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
+    let super_pressed = keys.pressed(Key::Super)
+        || key_codes.any_pressed([KeyCode::SuperLeft, KeyCode::SuperRight]);
+    let alt_pressed =
+        keys.pressed(Key::Alt) || key_codes.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
+    let shift_pressed = keys.pressed(Key::Shift)
+        || key_codes.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+
+    let (command_pressed, other_command_pressed, native_command_key) = if cfg!(target_os = "macos")
+    {
+        (super_pressed, ctrl_pressed, Key::Super)
+    } else {
+        (ctrl_pressed, super_pressed, Key::Control)
+    };
+
+    if command_pressed
+        && !other_command_pressed
+        && !alt_pressed
+        && !shift_pressed
+        && let Some((shortcut_char, edit)) = clipboard_shortcut_for_key_code(input.key_code)
+    {
+        // `bevy_ui_widgets::TextInputPlugin` handles Ctrl/Cmd + A/C/X/V when `ButtonInput<Key>`
+        // reports the logical modifier and `logical_key` is a matching ASCII letter or a non-ASCII
+        // character. It misses ASCII control characters (e.g. `\u{3}`/`\u{16}` sent by some X11 or
+        // Wayland setups), `Key::Unidentified`, and events where only the physical modifier key
+        // code is pressed. Queue the edit here only in those fallback cases so shortcuts never
+        // fire twice.
+        let handled_by_text_input = keys.pressed(native_command_key)
+            && match &input.logical_key {
+                Key::Character(c) if c.is_ascii() => c.eq_ignore_ascii_case(shortcut_char),
+                Key::Character(_) => true,
+                _ => false,
+            };
+        if !handled_by_text_input {
+            editable.queue_edit(edit);
+        }
+        event.propagate(false);
+        return;
+    }
+
+    let modified = ctrl_pressed || super_pressed || alt_pressed;
     match &input.logical_key {
         Key::Enter if !modified => {
             event.propagate(false);
@@ -1053,6 +1099,57 @@ fn on_editor_key(
         Key::Escape => state.editor_action = Some(EditorAction::Cancel),
         _ => {}
     }
+}
+
+fn clipboard_shortcut_for_key_code(key_code: KeyCode) -> Option<(&'static str, TextEdit)> {
+    match key_code {
+        KeyCode::KeyA => Some(("a", TextEdit::SelectAll)),
+        KeyCode::KeyC => Some(("c", TextEdit::Copy)),
+        KeyCode::KeyX => Some(("x", TextEdit::Cut)),
+        KeyCode::KeyV => Some(("v", TextEdit::Paste)),
+        _ => None,
+    }
+}
+
+/// Replaces pasted line breaks with spaces in the single-line note field so pasted multi-line
+/// snippets remain visible on one line instead of hiding behind `TextLayout::no_wrap()`.
+fn flatten_editor_newlines(mut editors: Query<&mut EditableText, With<EditorInput>>) {
+    for mut editable in &mut editors {
+        if editable.allow_newlines || editable.is_composing() {
+            continue;
+        }
+        let current = editable.value().to_string();
+        if !current.contains(['\r', '\n']) {
+            continue;
+        }
+        let flattened = flatten_single_line(&current);
+        editable.editor_mut().set_text(&flattened);
+        editable.queue_edit(TextEdit::TextEnd(false));
+    }
+}
+
+fn flatten_single_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
+                if !out.ends_with(' ') && !out.is_empty() && chars.peek().is_some() {
+                    out.push(' ');
+                }
+            }
+            '\n' => {
+                if !out.ends_with(' ') && !out.is_empty() && chars.peek().is_some() {
+                    out.push(' ');
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn update_pins(
@@ -1385,5 +1482,189 @@ mod tests {
             });
         }
         app.update();
+    }
+
+    fn press_ctrl_combo(
+        app: &mut App,
+        window: Entity,
+        key_code: KeyCode,
+        logical_key: Key,
+        with_logical_ctrl: bool,
+    ) {
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::ControlLeft);
+        if with_logical_ctrl {
+            app.world_mut()
+                .resource_mut::<ButtonInput<Key>>()
+                .press(Key::Control);
+        }
+        app.world_mut().write_message(KeyboardInput {
+            key_code,
+            logical_key: logical_key.clone(),
+            state: ButtonState::Pressed,
+            text: None,
+            repeat: false,
+            window,
+        });
+        app.update();
+        app.world_mut().write_message(KeyboardInput {
+            key_code,
+            logical_key,
+            state: ButtonState::Released,
+            text: None,
+            repeat: false,
+            window,
+        });
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .release(KeyCode::ControlLeft);
+        if with_logical_ctrl {
+            app.world_mut()
+                .resource_mut::<ButtonInput<Key>>()
+                .release(Key::Control);
+        }
+        app.update();
+    }
+
+    #[test]
+    fn editor_handles_ctrl_select_copy_paste_for_ascii_and_control_chars() -> Result<(), BevyError>
+    {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            ImagePlugin::default(),
+            TextureAtlasPlugin,
+            WindowPlugin::default(),
+            InputPlugin,
+            InputFocusPlugin,
+            InputDispatchPlugin,
+            TransformPlugin,
+            MeshPlugin,
+            CameraPlugin,
+            TextPlugin,
+            UiPlugin,
+            DefaultPickingPlugins,
+            UiDebuggerPlugin::default(),
+        ));
+        let (window, resolution) = app
+            .world_mut()
+            .query_filtered::<(Entity, &Window), With<PrimaryWindow>>()
+            .single(app.world())
+            .map(|(entity, window)| (entity, window.resolution.clone()))?;
+        app.world_mut().spawn((
+            Camera2d,
+            UiPickingCamera,
+            Camera {
+                computed: ComputedCameraValues {
+                    target_info: Some(RenderTargetInfo {
+                        physical_size: resolution.physical_size(),
+                        scale_factor: resolution.scale_factor(),
+                    }),
+                    ..default()
+                },
+                ..default()
+            },
+        ));
+        app.update();
+
+        let state = app.world().resource::<OverlayState>();
+        let pencil = state.pencil.ok_or("inspector button missing")?;
+        let game_note = state.game_note.ok_or("game note button missing")?;
+        let pencil_pos = center(&app, pencil)?;
+        click(&mut app, window, pencil_pos)?;
+        let game_note_pos = center(&app, game_note)?;
+        click(&mut app, window, game_note_pos)?;
+        let input = app
+            .world()
+            .resource::<OverlayState>()
+            .editor_input
+            .ok_or("editor missing")?;
+
+        // Ensure normal ASCII `Ctrl+V` doesn't paste twice and control-char `Ctrl+A`/`Ctrl+C`/`Ctrl+V`
+        // (e.g. `\u{1}`, `\u{3}`, `\u{16}` sent by some Wayland/X11 backends) work cleanly.
+        type_a(&mut app, window);
+        check_eq(value(&app, input)?.as_str(), "a", "typed initial char")?;
+
+        // Select all using ASCII control-char `\u{1}` and copy via `\u{3}`.
+        press_ctrl_combo(
+            &mut app,
+            window,
+            KeyCode::KeyA,
+            Key::Character("\u{1}".into()),
+            true,
+        );
+        press_ctrl_combo(
+            &mut app,
+            window,
+            KeyCode::KeyC,
+            Key::Character("\u{3}".into()),
+            true,
+        );
+        // Move to end, paste once via normal `'v'`, then once via control-char `\u{16}`.
+        app.world_mut()
+            .get_mut::<EditableText>(input)
+            .ok_or("editable missing")?
+            .queue_edit(TextEdit::TextEnd(false));
+        app.update();
+
+        // Only assert OS/clipboard round-trip when a clipboard backend is active in this env.
+        let clipboard_supported = {
+            let mut clip = app.world_mut().resource_mut::<bevy::clipboard::Clipboard>();
+            clip.set_text("hello\nworld").is_ok()
+        };
+        if clipboard_supported {
+            press_ctrl_combo(
+                &mut app,
+                window,
+                KeyCode::KeyV,
+                Key::Character("v".into()),
+                true,
+            );
+            check_eq(
+                value(&app, input)?.as_str(),
+                "ahello world",
+                "single-line paste via normal Ctrl+V",
+            )?;
+            press_ctrl_combo(
+                &mut app,
+                window,
+                KeyCode::KeyA,
+                Key::Unidentified(bevy::input::keyboard::NativeKey::Unidentified),
+                false,
+            );
+            press_ctrl_combo(
+                &mut app,
+                window,
+                KeyCode::KeyC,
+                Key::Character("\u{3}".into()),
+                true,
+            );
+            app.world_mut()
+                .get_mut::<EditableText>(input)
+                .ok_or("editable missing")?
+                .clear();
+            app.update();
+            press_ctrl_combo(
+                &mut app,
+                window,
+                KeyCode::KeyV,
+                Key::Character("\u{16}".into()),
+                true,
+            );
+            check_eq(
+                value(&app, input)?.as_str(),
+                "ahello world",
+                "paste via control-char Ctrl+V",
+            )?;
+        }
+
+        check_eq(
+            flatten_single_line("line1\r\nline2\n\nline3\n").as_str(),
+            "line1 line2 line3",
+            "newline flattening",
+        )?;
+        Ok(())
     }
 }
