@@ -392,7 +392,7 @@ fn spawn_overlay(mut commands: Commands, config: Res<Config>, mut state: ResMut<
         .id();
     state.root = Some(root);
     state.visible = true;
-    info!(
+    bevy::log::info!(
         "bevy_ui_debugger overlay active: toggle with {:?}, click the corner button to annotate",
         config.toggle_key
     );

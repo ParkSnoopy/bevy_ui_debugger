@@ -20,6 +20,7 @@ system-clipboard = ["bevy/system_clipboard"]
 bevy = { version = "0.20", default-features = false, features = [
     "std",
     "bevy_clipboard",
+    "bevy_log",
     "bevy_ui_widgets",
     "bevy_picking",
     "ui_picking",
