@@ -17,15 +17,14 @@ Review feedback written against the running UI can be pasted straight into a bug
 
 ## Quick start
 
-Keep the LGPL-licensed debugger out of default builds by declaring it as an
-optional dependency in your game's `Cargo.toml`:
+Add [`bevy_ui_debugger` from crates.io](https://crates.io/crates/bevy_ui_debugger) to your game's `Cargo.toml`.  
 
 ```toml
 [features]
 ui-debugger = ["dep:bevy_ui_debugger"]
 
 [dependencies]
-bevy_ui_debugger = { git = "https://github.com/ParkSnoopy/bevy_ui_debugger", version = "0.1", optional = true }
+bevy_ui_debugger = { version = "0.1", optional = true }
 ```
 
 ```rust
