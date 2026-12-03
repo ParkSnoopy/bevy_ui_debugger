@@ -17,25 +17,47 @@ Review feedback written against the running UI can be pasted straight into a bug
 
 ## Quick start
 
+Keep the LGPL-licensed debugger out of default builds by declaring it as an
+optional dependency in your game's `Cargo.toml`:
+
 ```toml
+[features]
+ui-debugger = ["dep:bevy_ui_debugger"]
+
 [dependencies]
-bevy_ui_debugger = { git = "https://github.com/ParkSnoopy/bevy_ui_debugger", version = "0.1" }
+bevy_ui_debugger = { git = "https://github.com/ParkSnoopy/bevy_ui_debugger", version = "0.1", optional = true }
 ```
 
 ```rust
 use bevy::prelude::*;
-use bevy_ui_debugger::UiDebuggerPlugin;
 
 fn main() {
     let mut app = App::new();
     app.add_plugins(DefaultPlugins);
-    app.add_plugins(UiDebuggerPlugin::default());
+    #[cfg(feature = "ui-debugger")]
+    app.add_plugins(bevy_ui_debugger::UiDebuggerPlugin::default());
     app.run();
 }
 ```
 
+Run these commands from your game repository:
+
+```sh
+# Development: include the overlay
+cargo run --features ui-debugger
+
+# Distribution: build without the debugger
+cargo build --release
+```
+
+Do not add `ui-debugger` to the host's default features or pass `--all-features`
+for distribution. The debugger can still appear in `Cargo.lock`; with the
+feature disabled, it is not compiled or linked into the game.
+
 The crate reads no command-line flags or environment variables.  
-Gate the plugin on the host's own switch and pass options as plugin fields.  
+To add a runtime switch within feature-enabled builds, gate plugin registration
+on the host's own flag and pass options as plugin fields.
+
 `F10` shows or hides the whole overlay.  
 Set `verbose: true` for the full note detail (geometry, style, cursor, window).
 

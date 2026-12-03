@@ -2,12 +2,15 @@
 
 ## Opting in
 
-The overlay should never ship enabled by default.  
-The crate reads no command-line arguments and no environment variables, so the host decides when to add the plugin and passes every option as a plugin field:
+Keep the debugger out of distribution builds with the optional host feature in
+the [quick start](../README.md#quick-start). To also control when the overlay
+loads in a development build, use a host flag; the crate reads no command-line
+arguments or environment variables.
 
 ```rust
+#[cfg(feature = "ui-debugger")]
 if args.ui_debug {
-    app.add_plugins(UiDebuggerPlugin {
+    app.add_plugins(bevy_ui_debugger::UiDebuggerPlugin {
         verbose: args.verbose,
         ..Default::default()
     });
